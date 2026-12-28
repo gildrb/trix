@@ -7,16 +7,7 @@ import unittest
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-CLI = """
-import sys
-from pathlib import Path
-import deploy
-
-deploy.CURRENT = Path.home() / 'current'
-deploy.PROFILE = Path.home() / 'system'
-deploy.ETC = Path.home() / 'etc'
-sys.exit(deploy.main())
-"""
+BINARY = sys.argv.pop(1)
 
 # Record the actual argv. Simulate only the filesystem effects of the two
 # privileged commands; never dispatch a command supplied to sudo.
@@ -27,6 +18,7 @@ import sys
 from pathlib import Path
 
 home = Path.home()
+profile = home / 'nix/var/nix/profiles/system'
 command = Path(sys.argv[0]).name
 args = sys.argv[1:]
 with (home / 'calls').open('a') as log:
@@ -42,15 +34,15 @@ if command == 'nix' and args[0] == 'build':
 elif command == 'sudo':
     if Path(args[1]).name == 'nix-env':
         if args[-2] == '--set':
-            generation = home / 'system-13-link'
+            generation = profile.with_name('system-13-link')
             generation.symlink_to(args[-1])
         else:
-            generation = home / f'system-{args[-1]}-link'
-        (home / 'system').unlink()
-        (home / 'system').symlink_to(generation)
+            generation = profile.with_name(f'system-{args[-1]}-link')
+        profile.unlink()
+        profile.symlink_to(generation)
     elif args[-1] == 'activate':
-        (home / 'current').unlink()
-        (home / 'current').symlink_to(Path(args[1]).parents[2])
+        (home / 'run/current-system').unlink()
+        (home / 'run/current-system').symlink_to(Path(args[1]).parents[2])
     else:
         sys.exit('unexpected sudo command')
 elif command != 'osascript' and [command, *args[:2]] != ['nix', 'store', 'diff-closures']:
@@ -71,6 +63,8 @@ class DeployTests(unittest.TestCase):
             "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}",
             "GIT_CONFIG_NOSYSTEM": "1",
             "PYTHONDONTWRITEBYTECODE": "1",
+            "TRIX_TEST_ROOT": str(self.home),
+            "TRIX_TEST_OS": "darwin",
         }
         boundary = self.bin / "boundary"
         boundary.write_text(f"#!{sys.executable}\n" + BOUNDARY)
@@ -117,11 +111,15 @@ class DeployTests(unittest.TestCase):
             )
             (system / "activate").symlink_to(boundary)
             (system / "sw/bin/darwin-rebuild").symlink_to(boundary)
-        (self.home / "system-9-link").symlink_to(self.old)
-        (self.home / "system").symlink_to("system-9-link")
-        (self.home / "current").symlink_to(self.old)
+        self.profile = self.home / "nix/var/nix/profiles/system"
+        self.profile.parent.mkdir(parents=True)
+        self.profile.with_name("system-9-link").symlink_to(self.old)
+        self.profile.symlink_to("system-9-link")
+        self.current = self.home / "run/current-system"
+        self.current.parent.mkdir()
+        self.current.symlink_to(self.old)
         (self.home / "etc").mkdir()
-        (self.home / "etc/static").symlink_to(self.home / "current/etc")
+        (self.home / "etc/static").symlink_to(self.current / "etc")
 
     def git(self, *args):
         return subprocess.check_output(
@@ -132,19 +130,16 @@ class DeployTests(unittest.TestCase):
         log = self.home / "calls"
         log.write_text("")
         result = subprocess.run(
-            [
-                sys.executable,
-                "-c",
-                CLI,
-                action,
-                "--repo",
-                self.repo,
-                "--host",
-                "laptop",
-            ],
+            [BINARY, "entrypoint", "--exact", "--nocapture"],
             cwd=Path(__file__).parent,
             check=False,
-            env=self.env | env,
+            env=self.env
+            | env
+            | {
+                "TRIX_TEST_ARGS": json.dumps(
+                    [action, "--repo", str(self.repo), "--host", "laptop"]
+                )
+            },
             input=answer,
             text=True,
             capture_output=True,
@@ -183,14 +178,14 @@ class DeployTests(unittest.TestCase):
                     "-H",
                     str(self.bin / "nix-env"),
                     "--profile",
-                    str(self.home / "system"),
+                    str(self.profile),
                     option,
                     str(value),
                 ],
                 ["-H", str(system / "sw/bin/darwin-rebuild"), "activate"],
             ],
         )
-        self.assertEqual((self.home / "current").resolve(), system)
+        self.assertEqual(self.current.resolve(), system)
 
     def test_status_distinguishes_local_edits_from_running_and_upstream(self):
         (self.home / "etc/static").unlink()
@@ -204,7 +199,7 @@ class DeployTests(unittest.TestCase):
         conflict.write_text("keep this")
         (self.candidate / "etc/config").symlink_to(self.candidate / "system")
         missing = str(self.home / "missing")
-        (self.candidate / "deploy.json").write_text(
+        (self.candidate / "etc/trix.json").write_text(
             json.dumps({"requiredPaths": [missing]})
         )
         self.cli("switch", "y\n", error=str(conflict))
@@ -245,7 +240,7 @@ class DeployTests(unittest.TestCase):
 
     def test_failed_verification_reports_missing_path_after_activation(self):
         missing = str(self.home / "missing")
-        (self.candidate / "deploy.json").write_text(
+        (self.candidate / "etc/trix.json").write_text(
             json.dumps({"verifyPaths": [missing]})
         )
         self.cli("switch", "y\n", error=missing)
@@ -256,11 +251,13 @@ class DeployTests(unittest.TestCase):
     def test_rollback_without_checkout_skips_gaps_and_newer_generations(self):
         self.repo.rename(self.home / "offline")
         for number in [2, 12, 15]:
-            (self.home / f"system-{number}-link").symlink_to(self.candidate)
-        (self.home / "system").unlink()
-        (self.home / "system").symlink_to("system-12-link")
-        (self.home / "current").unlink()
-        (self.home / "current").symlink_to(self.candidate)
+            self.profile.with_name(f"system-{number}-link").symlink_to(self.candidate)
+        self.profile.unlink()
+        self.profile.symlink_to("system-12-link")
+        self.current.unlink()
+        self.current.symlink_to(self.candidate)
+        report = self.cli("history")
+        self.assertLess(report.index(self.upstream), report.index(self.base))
         self.cli("rollback", "y\n")
         self.assertEqual(
             self.commands("nix"),

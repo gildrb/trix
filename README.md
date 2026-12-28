@@ -1,85 +1,97 @@
-# darwin-deploy
+# Trix
 
-Preview and switch an existing nix-darwin Mac to a Git branch without pulling, stashing or deploying local edits. Optional background builds leave activation to the operator.
+Trix builds a Git revision, previews the changes and verifies activation on NixOS and nix-darwin. A Rust CLI runs the deployment. Nix modules declare what counts as healthy and when rollback is safe.
 
-## Install
+## Try a preview
 
-Try it from any directory. Requires a flake-enabled Nix installation, an existing nix-darwin generation and a local Git checkout with an `origin` remote.
+From an existing NixOS or nix-darwin machine with flakes enabled and a local checkout:
 
 ```sh
-nix run github:gildrb/darwin-deploy -- preview --repo ~/src/nix --host laptop
+nix run github:gildrb/trix -- preview --repo /path/to/flake --host laptop
 ```
 
-Defaults: `/etc/nix-darwin`, the Mac’s `LocalHostName` and `origin/main`. `--host` selects the `darwinConfigurations` key. `--branch` selects a branch on `origin`.
+This fetches `origin/main` without pulling, rebasing or including local edits. `--source checkout` uses committed `HEAD` without fetching. `--host` names the flake output, not a remote deployment target. Defaults: the local hostname and `/etc/nixos` or `/etc/nix-darwin`.
 
-For repeatable installs add a flake input, commit `flake.lock`, and import the module in the existing `darwinSystem` modules list:
+## Install with a flake
+
+Add `inputs.trix.url = "github:gildrb/trix";` and commit the updated `flake.lock`. Pass `trix` and `self` into the host module or use the following module expressions directly inside the flake's `outputs`.
+
+NixOS example:
 
 ```nix
-inputs.darwin-deploy.url = "github:gildrb/darwin-deploy";
+{
+  imports = [ trix.nixosModules.default ];
+  system.configurationRevision = self.rev or null;
+  programs.trix = {
+    enable = true;
+    host = "node";
+    units = [ "sshd.service" ];
+    http.api = "http://127.0.0.1:8080/health";
+    statefulUnits = [ "system/postgresql.service" ];
+    startupGraceSeconds = 90;
+    rollback = "automatic";
+  };
+}
 ```
+
+nix-darwin example:
 
 ```nix
-modules = [
-  inputs.darwin-deploy.darwinModules.default
-  {
-    system.configurationRevision = inputs.self.rev or null;
-    programs.darwin-deploy = {
-      enable = true;
-      repository = "/Users/alex/src/nix";
-      host = "laptop";
-      command = "mac";
-      interval = 3600;
-    };
-  }
-];
+{
+  imports = [ trix.darwinModules.default ];
+  system.configurationRevision = self.rev or null;
+  programs.trix = {
+    enable = true;
+    host = "laptop";
+    command = "mac";
+    interval = 3600;
+    requiredPaths = [ "/etc/nix-darwin/.git" ];
+    verifyPaths = [ "/run/current-system/sw/bin/darwin-rebuild" ];
+  };
+}
 ```
 
-Apply once with the existing deployment command. The module builds against the host’s nixpkgs. Without the module, install `inputs.darwin-deploy.packages.${pkgs.stdenv.hostPlatform.system}.default` for the `darwin-deploy` command. Neither installation changes sudo policy.
+Activate once with the normal host rebuild command or `nix run github:gildrb/trix -- switch` with the same repository and host flags as the preview. The module installs `trix` and the optional command alias. It does not change sudo policy.
 
-## Use
+## Review and apply a generation
 
 | Command | Effect |
 | --- | --- |
-| `mac status` | Show running revision, profile, drift, local edits and recent upstream differences. |
-| `mac preview` | Fetch, build, check prerequisites and compare closures. No sudo. |
-| `mac switch` | Repeat preview, ask once, select the reviewed store path, activate and verify. |
-| `mac verify` | Check the running system offline. Exit nonzero on drift. |
-| `mac rollback` | Review and reactivate the previous retained generation without fetching or rebuilding. |
-| `mac prebuild` | Build pending changes and notify on readiness or failure. Never activate. |
+| `trix status` | Compare the running generation, profile, checkout and selected source. Report drift. |
+| `trix preview` | Build and compare closures. Also show changed system and user units on Linux. |
+| `trix switch` | Repeat the review, ask for confirmation, then activate the reviewed store path. |
+| `trix verify` | Check the active generation without Git or a rebuild. Fail on drift or unhealthy probes. |
+| `trix history` | List retained system profiles, generation numbers and available revisions. |
+| `trix rollback` | Review and select the preceding retained generation, skipping gaps. |
+| `trix prebuild` | Prepare a pending candidate in `~/.local/state/trix` without activation. |
 
-### What gets deployed
+## Protect NixOS deployments
 
-Fetch updates the remote-tracking ref, not the checkout. The build uses a `git+file` flake pinned to the fetched commit with lock updates forbidden. Each switch shows its own candidate: a push after preview can change the next switch, but a push during confirmation cannot change the path being activated. A per-user lock serializes invocations.
+After confirmation, Trix runs a dry activation and starts a systemd service. Closing the terminal does not cancel the trial. Follow it with `journalctl -fu trix-activate.service`. `preview --details` explicitly requests a privileged dry activation without starting a trial.
 
-The module’s `interval` is in seconds; omit it to disable the user LaunchAgent. Scheduling needs `system.primaryUser`, noninteractive Git access and macOS notification permission for Script Editor. See `~/Library/Logs/darwin-deploy.log`. Consecutive identical notifications are suppressed. The latest candidate stays rooted under `~/.local/state/darwin-deploy` until replaced or an up-to-date prebuild clears it.
+The worker checks the reviewed profile and active mode under a lock, runs workload guards, then tests the candidate in the same specialisation. Only a healthy trial advances the boot profile to the parent generation. On failure, Trix restores and verifies the previous system unless either generation specifies `rollback = "manual"` or protected units changed. A boot installation failure leaves the tested system running and attempts to restore the previous profile; inspect the boot partition before rebooting.
 
-### Host checks
+`statefulUnits` covers additions, removals and changes to named units and their drop-ins across both generations. Back up the data before `switch --stateful` or `rollback --stateful`. Nix cannot reverse database migrations.
 
-Preflight checks the platform, activation tools and conflicting `/etc` entries. The module supplies known file hashes and optional checks, stored with each generation:
+## Check macOS before activation
 
-```nix
-programs.darwin-deploy = {
-  requiredPaths = [ "/Users/alex/src/dotfiles/.git" ];
-  verifyPaths = [ "/etc/ssh/ssh_config" ];
-  verifyLinks."/Users/alex/.config/editor" = "/Users/alex/src/dotfiles/editor";
-};
-```
+Trix checks the platform, activation tools, prerequisites and unmanaged `/etc` conflicts before sudo. After activation it checks the profile, `/run/current-system`, `/etc/static` and declared probes. Rollback is manual: reactivating a generation cannot undo application installs, mutable files or external actions.
 
-Verification compares the active store path, system profile, `/etc/static` and declared paths and links. Keep checks local: probing an automount can contact a remote server. Missing revision metadata limits Git comparisons; set `system.configurationRevision` as above.
+Set `interval` in seconds to schedule background builds for the Darwin primary user. Notifications report readiness or failure. Log: `~/Library/Logs/trix.log`. No background switch.
 
-## Limitations and recovery
+## Declare host checks
 
-- For modern nix-darwin on Apple silicon and Intel with the default system profile, a root-level flake and a simple host key. Not a first-install tool. Only enable background builds for trusted repositories.
-- Preview does not execute the candidate’s activation script. Permissions, Home Manager collisions and custom activation steps can still fail. The tool does not make third-party activation scripts offline or atomic.
-- As with `darwin-rebuild switch`, profile selection precedes activation. On failure inspect `mac status`, then `mac rollback` or use the printed generation number with `sudo darwin-rebuild --switch-generation N`. An older generation may not include this command. Rollback reruns its activation scripts; it cannot reverse data changes, application installs or external effects.
+Each generation carries its own policy in `etc/trix.json`. `checks` maps names to argument lists starting with an absolute executable. NixOS `guards` use the same format, immediately before the trial. Commands receive `TRIX_PHASE` (`baseline`, `guard` or `verify`) and `TRIX_SPECIALISATION` (empty for the parent). Use read-only probes that finish within 15 seconds. The Linux worker runs them as root; interactive checks run as the caller. Never put credentials in the policy or arguments.
+
+See [module options](module.nix) for `userUnits`, `verifyLinks`, `source`, `repository`, `branch` and other settings.
+
+## Limitations
+
+Local machines only. Requires an existing numbered system profile and a trusted, locked configuration flake. Trix does not bootstrap an OS, deploy uncommitted changes or replace backups. Without the module, generation-specific checks and stateful-unit declarations are unavailable. Without `system.configurationRevision`, revision reporting may be incomplete. Preview builds the flake; activation runs its code with elevated privileges.
 
 ## Development
 
-`nix flake check` runs offline deployment tests with disposable Git repositories and isolated system commands. On macOS it also builds the package. No test switches the host.
-
-## Credits
-
-Built on [Nix](https://github.com/NixOS/nix) and [nix-darwin](https://github.com/nix-darwin/nix-darwin).
+`nix flake check` builds the locked Rust package and exercises both deployment paths against temporary Git repositories and disposable system profiles. Python is used only for the process fixtures. CI runs on Linux and macOS.
 
 ## License
 

@@ -1,0 +1,22 @@
+[package]
+name = "trix"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Review, trial and verify NixOS and nix-darwin deployments"
+license = "MIT"
+repository = "https://github.com/gildrb/trix"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+percent-encoding = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"

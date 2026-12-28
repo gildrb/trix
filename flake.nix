@@ -1,61 +1,46 @@
 {
-  description = "Review, prebuild and switch nix-darwin generations from Git";
-
-  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-26.05-darwin";
+  description = "Review, trial and verify NixOS and nix-darwin deployments";
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
+  inputs.nixpkgsDarwin.url = "github:NixOS/nixpkgs/nixpkgs-26.05-darwin";
 
   outputs =
-    { self, nixpkgs }:
+    {
+      self,
+      nixpkgs,
+      nixpkgsDarwin,
+    }:
     let
-      darwin = [
+      inherit (nixpkgs) lib;
+      eachSystem = lib.genAttrs [
         "aarch64-darwin"
         "x86_64-darwin"
+        "aarch64-linux"
+        "x86_64-linux"
       ];
-      each =
-        systems: build: nixpkgs.lib.genAttrs systems (system: build nixpkgs.legacyPackages.${system});
     in
     {
-      darwinModules.default = import ./module.nix;
-      packages = each darwin (pkgs: {
-        default = pkgs.callPackage ./package.nix { };
-      });
-      apps = each darwin (pkgs: {
+      nixosModules.default = import ./module.nix { darwin = false; };
+      darwinModules.default = import ./module.nix { darwin = true; };
+      packages = eachSystem (
+        system:
+        let
+          input = if lib.hasSuffix "-darwin" system then nixpkgsDarwin else nixpkgs;
+          trix = input.legacyPackages.${system}.callPackage ./package.nix { };
+        in
+        {
+          inherit trix;
+          default = trix;
+        }
+      );
+      apps = eachSystem (system: {
         default = {
           type = "app";
-          program = pkgs.lib.getExe self.packages.${pkgs.stdenv.hostPlatform.system}.default;
-          meta.description = self.packages.${pkgs.stdenv.hostPlatform.system}.default.meta.description;
+          program = lib.getExe self.packages.${system}.trix;
+          meta.description = self.packages.${system}.trix.meta.description;
         };
       });
-      checks =
-        each
-          (
-            darwin
-            ++ [
-              "x86_64-linux"
-              "aarch64-linux"
-            ]
-          )
-          (
-            pkgs:
-            {
-              deployment =
-                pkgs.runCommand "check-deployment"
-                  {
-                    nativeBuildInputs = [
-                      pkgs.python3
-                      pkgs.git
-                      pkgs.writableTmpDirAsHomeHook
-                    ];
-                  }
-                  ''
-                    cp ${./deploy.py} deploy.py
-                    cp ${./test_deploy.py} test_deploy.py
-                    python3 -m unittest -v
-                    touch "$out"
-                  '';
-            }
-            // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
-              package = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
-            }
-          );
+      checks = eachSystem (system: {
+        inherit (self.packages.${system}) trix;
+      });
     };
 }
