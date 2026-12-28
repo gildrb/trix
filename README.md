@@ -2,6 +2,26 @@
 
 Trix builds a Git revision, previews the changes and verifies activation on NixOS and nix-darwin. A Rust CLI runs the deployment. Nix modules declare what counts as healthy and when rollback is safe.
 
+## Install
+
+Run a pinned release with Nix:
+
+```sh
+nix run github:gildrb/trix/v0.3.0 -- --help
+```
+
+Or download an archive and `SHA256SUMS` from [GitHub Releases](https://github.com/gildrb/trix/releases/latest). Choose `darwin` for macOS or `linux` for NixOS, and `aarch64` for Apple Silicon or ARM64, `x86_64` for Intel or AMD64.
+
+Verify the archive before extraction. Example for Apple Silicon:
+
+```sh
+grep '  trix-0.3.0-aarch64-darwin.tar.gz$' SHA256SUMS | shasum -a 256 -c -
+tar -xzf trix-0.3.0-aarch64-darwin.tar.gz
+./trix --version
+```
+
+The archive contains `trix` and its license. Put `trix` on `PATH` alongside Git, Nix and sudo. Linux needs systemd. Health checks can require curl and GNU `timeout`. macOS archives are not notarized. The Nix package supplies the helper tools.
+
 ## Try a preview
 
 From an existing NixOS or nix-darwin machine with flakes enabled and a local checkout:
@@ -119,6 +139,8 @@ Local machines only. Requires an existing numbered system profile and a trusted,
 ## Development
 
 `nix flake check` builds the locked Rust package and exercises both deployment paths against temporary Git repositories and disposable system profiles. Python is used only for the process fixtures. CI runs on Linux and macOS.
+
+For a release, update the version in `Cargo.toml` and `Cargo.lock`, then push a matching `vMAJOR.MINOR.PATCH` tag. The release workflow tests all four native builds, checks the extracted executables and publishes the archives with `SHA256SUMS` only if every build passes.
 
 ## License
 
