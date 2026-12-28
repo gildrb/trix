@@ -29,6 +29,7 @@ pub(crate) struct Repository {
     pub(crate) path: PathBuf,
     pub(crate) branch: String,
     pub(crate) source: Source,
+    pub(crate) impure: bool,
     pub(crate) host: String,
 }
 
@@ -174,13 +175,16 @@ impl Repository {
             ),
         };
         let flake = format!("git+file://{path}?rev={commit}{reference}#{attr}");
-        let system = output(
-            Command::new("nix")
-                .args(["build", "--out-link"])
-                .arg(link)
-                .args(["--print-out-paths", "--no-update-lock-file", &flake]),
-        )?;
-        let system = PathBuf::from(system);
+        let mut build = Command::new("nix");
+        build.arg("build");
+        if self.impure {
+            build.arg("--impure");
+        }
+        let system = PathBuf::from(output(build.arg("--out-link").arg(link).args([
+            "--print-out-paths",
+            "--no-update-lock-file",
+            &flake,
+        ]))?);
         ensure!(
             link.canonicalize()? == system,
             "Build output does not match the candidate link"

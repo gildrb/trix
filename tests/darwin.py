@@ -387,6 +387,18 @@ class DeployTests(unittest.TestCase):
         )
         self.assert_activation(self.old, "--switch-generation", 9)
 
+    def test_build_evaluation_requires_explicit_opt_in_for_local_inputs(self):
+        config = self.home / "settings.json"
+        for settings in [{}, {"impure": False}, {"impure": True}]:
+            config.write_text(json.dumps(settings))
+            for action, code in [("preview", 0), ("prebuild", 0), ("switch", 2)]:
+                with self.subTest(settings=settings, action=action):
+                    self.cli(action, code=code, TRIX_CONFIG=str(config))
+                    (build,) = [
+                        args for args in self.commands("nix") if args[0] == "build"
+                    ]
+                    self.assertEqual("--impure" in build, settings.get("impure", False))
+
     def test_prebuild_retries_failures_and_notifies_once_per_outcome(self):
         for failure, message in [
             ("nix", "failed"),

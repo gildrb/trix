@@ -73,6 +73,8 @@ nix-darwin example:
 
 Activate once with the normal host rebuild command or `nix run github:gildrb/trix -- switch` with the same repository and host flags as the preview. The module installs `trix` and the optional command alias. It does not change sudo policy.
 
+Evaluation is pure by default. If your flake imports a local hardware configuration outside the repository, set `programs.trix.impure = true;` and activate once with your normal rebuild command using `--impure`. The installed Trix then passes `--impure` to `nix build` for `preview`, `prebuild` and `switch`. Only enable this for trusted flakes: evaluation can read local files and environment variables, so the same Git revision can produce different systems. Use `switch --expected PATH` to require the previewed store path.
+
 ## Review and apply a generation
 
 | Command | Effect |

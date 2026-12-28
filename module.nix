@@ -86,6 +86,7 @@ let
           branch
           host
           source
+          impure
           statusCommand
           previewCommand
           ;
@@ -126,6 +127,7 @@ in
       default = "origin";
       description = "Fetch the remote branch or deploy the checkout's committed HEAD.";
     };
+    impure = lib.mkEnableOption "impure flake evaluation during preview, prebuild and switch, allowing access to local files and environment variables";
     statusCommand = mkOption {
       type = types.nullOr executable;
       default = null;

@@ -37,6 +37,7 @@ struct Settings {
     branch: Option<String>,
     host: Option<String>,
     source: Source,
+    impure: bool,
     status_command: Option<PathBuf>,
     preview_command: Option<PathBuf>,
     policy: Policy,
@@ -183,6 +184,7 @@ fn repository(cli: &Cli, settings: &mut Settings, platform: Platform) -> Result<
         path,
         branch,
         source: cli.source.unwrap_or(settings.source),
+        impure: settings.impure,
         host,
     })
 }
