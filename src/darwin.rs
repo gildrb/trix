@@ -96,7 +96,12 @@ pub(crate) fn verify(paths: &Paths, system: &Path) -> Result<()> {
     )
 }
 
-pub(crate) fn activate(paths: &Paths, old: &Snapshot, new: &Candidate) -> Result<()> {
+pub(crate) fn activate(
+    paths: &Paths,
+    old: &Snapshot,
+    new: &Candidate,
+    interactive: bool,
+) -> Result<()> {
     old.unchanged(paths)?;
     let path = env::var_os("PATH").context("PATH not set")?;
     let nix_env = env::split_paths(&path)
@@ -104,7 +109,7 @@ pub(crate) fn activate(paths: &Paths, old: &Snapshot, new: &Candidate) -> Result
         .map(|directory| directory.join("nix-env"))
         .find(|tool| executable(tool))
         .context("nix-env not found.")?;
-    let mut select = Command::new("sudo");
+    let mut select = crate::sudo(interactive);
     select
         .arg("-H")
         .arg(nix_env)
@@ -116,7 +121,7 @@ pub(crate) fn activate(paths: &Paths, old: &Snapshot, new: &Candidate) -> Result
     };
     run(&mut select)?;
     points_to(&paths.profile, &new.base).context("System profile changed before activation.")?;
-    run(Command::new("sudo")
+    run(crate::sudo(interactive)
         .arg("-H")
         .arg(new.target.join(REBUILD))
         .arg("activate"))?;

@@ -48,15 +48,21 @@ if command == 'nix' and args[0] == 'build':
     link.unlink(missing_ok=True)
     link.symlink_to(root / 'new')
     print(root / 'new')
+elif command == 'preview-hook':
+    record('preview', *args)
+    if args[-1] == 'true':
+        for index in range(143):
+            print(f'private-file-{index}')
 elif command == 'nix' and args[:2] == ['store', 'diff-closures']:
     record('diff', *args[2:])
 elif command == 'systemd-run':
     record('service', *args)
     worker = args.index(os.environ['TRIX_WORKER'])
-    os.environ['TRIX_TEST_ARGS'] = json.dumps(args[worker + 1:])
+    print('service chatter', flush=True)
+    print('service diagnostic', file=sys.stderr)
     os.environ['IN_SERVICE'] = 'yes'
     binary = os.environ['TEST_BINARY']
-    os.execv(binary, [binary, 'entrypoint', '--exact', '--nocapture'])
+    os.execv(binary, [binary, *args[worker + 1:]])
 elif command == 'switch-to-configuration':
     system = Path(program).parents[1]
     name = str(system.relative_to(root))
@@ -71,6 +77,8 @@ elif command == 'switch-to-configuration':
         if os.getenv('TAKEOVER') == 'profile':
             replace(profile, 'system-6-link')
         if name == os.getenv('FAIL_TEST'):
+            print('trial chatter')
+            print('trial diagnostic', file=sys.stderr)
             sys.exit(6)
     elif action == 'boot':
         record('effect', name + ' boot', profile.resolve().name)
@@ -168,6 +176,7 @@ class LinuxTests(unittest.TestCase):
         self.boundary.chmod(0o755)
         for name in (
             "nix",
+            "preview-hook",
             "sudo",
             "systemd-run",
             "timeout",
@@ -196,6 +205,7 @@ class LinuxTests(unittest.TestCase):
             "branch": "main",
             "source": "checkout",
             "host": "node",
+            "previewCommand": str(self.bin / "preview-hook"),
             "policy": {**self.defaults, "checks": self.probe("wrapper")},
         }
         Path(self.env["TRIX_CONFIG"]).write_text(json.dumps(settings))
@@ -220,13 +230,13 @@ class LinuxTests(unittest.TestCase):
         (system / "etc/trix.json").write_text(json.dumps(manifest))
         return system
 
-    def cli(self, *args, succeeds=True, answer="y\n", **env):
+    def cli(self, *args, code=0, answer="", **env):
         log = self.root / "events"
         log.write_text("")
         result = subprocess.run(
-            [sys.argv[1], "entrypoint", "--exact", "--nocapture"],
+            [sys.argv[1], *args],
             check=False,
-            env=self.env | env | {"TRIX_TEST_ARGS": json.dumps(args)},
+            env=self.env | env,
             cwd=self.root,
             input=answer,
             text=True,
@@ -236,8 +246,17 @@ class LinuxTests(unittest.TestCase):
         self.events = [json.loads(line) for line in log.read_text().splitlines()]
         report = result.stdout + result.stderr
         self.assertNotIn("Traceback", report)
-        self.assertEqual(result.returncode, 0 if succeeds else 1, report)
-        return report
+        self.assertEqual(result.returncode, code, report)
+        if code:
+            self.assertEqual(result.stdout, "")
+        if "--json" in args:
+            if not code:
+                self.assertEqual(result.stderr, "")
+            self.assertEqual(len(report.splitlines()), 1, report)
+            return json.loads(report)
+        if not code and args[0] in ("switch", "rollback"):
+            self.assertEqual(result.stdout, f"{self.current.resolve()}\n")
+        return result.stderr if code else result.stdout
 
     def calls(self, kind):
         return [args for event, *args in self.events if event == kind]
@@ -255,14 +274,18 @@ class LinuxTests(unittest.TestCase):
             checks=self.probe("ready"),
             userUnits={"operator": ["queue.service"]},
         )
-        self.cli("switch")
+        result = self.cli("switch", "--yes", "--json")
+        self.assertEqual(result["outcome"], "switched")
+        self.assertEqual(result["deployment"]["revision"], self.revision)
+        for sudo in self.calls("sudo"):
+            self.assertEqual(sudo[0], "-n")
         self.assertEqual(self.calls("dry"), [["new"]])
         (service,) = self.calls("service")
         self.assertTrue(
             any(Path(arg).name == "systemd-run" for arg in self.calls("sudo")[-1])
         )
         for flag in (
-            "--unit=fixture-activate",
+            "--unit=fixture-activate.service",
             "--wait",
             "--collect",
             "--service-type=exec",
@@ -293,7 +316,7 @@ class LinuxTests(unittest.TestCase):
         self.system("new", installBootloader=True)
         target = "new/specialisation/studio"
         self.system(target, checks=self.probe("after"), installBootloader=True)
-        self.cli("switch")
+        self.cli("switch", "--yes")
         self.assertEqual(self.calls("dry"), [[target]])
         self.assertIn(
             ["before", "baseline", "studio", "old/specialisation/studio", None],
@@ -312,7 +335,9 @@ class LinuxTests(unittest.TestCase):
     def test_failed_trial_restores_and_verifies_previous_policy(self):
         self.system("old", checks=self.probe("previous"))
         self.system("new", checks=self.probe("replacement"))
-        self.cli("switch", succeeds=False, FAIL_TEST="new")
+        error = self.cli("switch", "--yes", "--json", code=1, FAIL_TEST="new")
+        self.assertTrue(error["reason"])
+        self.assertTrue(error["message"])
         self.assert_state("old", "old", ["new test", "old"], ["old test", "old"])
         self.assertEqual(
             self.calls("probe")[-1], ["previous", "verify", "", "old", "yes"]
@@ -325,7 +350,7 @@ class LinuxTests(unittest.TestCase):
         self.assertEqual(self.calls("probe"), [])
         self.assertEqual(self.calls("unit"), [])
         self.assertEqual(self.calls("http"), [[url]])
-        report = self.cli("switch", succeeds=False, UNAVAILABLE=url)
+        report = self.cli("switch", "--yes", code=1, UNAVAILABLE=url)
         self.assertIn("archive", report)
         self.assertEqual(self.calls("service"), [])
         self.assert_state("old", "old")
@@ -333,7 +358,7 @@ class LinuxTests(unittest.TestCase):
     def test_first_install_uses_trusted_baseline(self):
         (self.root / "old/etc/trix.json").unlink()
         self.system("new", checks=self.probe("candidate"))
-        self.cli("switch")
+        self.cli("switch", "--yes")
         self.assertEqual(
             self.calls("probe")[0], ["wrapper", "baseline", "", "old", None]
         )
@@ -347,7 +372,7 @@ class LinuxTests(unittest.TestCase):
         self.system("new", http={"api": url}, units=["worker.service"])
         for failure in ({"UNAVAILABLE": url}, {"INACTIVE": "worker.service"}):
             with self.subTest(failure=failure):
-                self.cli("switch", succeeds=False, **failure)
+                self.cli("switch", "--yes", code=1, **failure)
                 self.assert_state(
                     "old", "old", ["new test", "old"], ["old test", "old"]
                 )
@@ -365,19 +390,30 @@ class LinuxTests(unittest.TestCase):
         self.assertEqual(self.calls("service"), [])
         self.assert_state("old", "old")
 
+    def test_switch_only_requests_host_file_list_with_details(self):
+        for flags, details in [([], "false"), (["--details"], "true")]:
+            review = self.cli("switch", *flags, answer="y\n", code=2)
+            self.assertEqual(
+                self.calls("preview"), [[str(self.repo), self.revision, details]]
+            )
+            self.assertEqual("private-file-0" in review, bool(flags))
+            self.assertEqual(self.calls("sudo"), [])
+            self.assert_state("old", "old")
+
     def test_busy_guard_runs_in_service_only_after_approval(self):
         self.system("new", guards=self.probe("busy"))
-        self.cli("switch", answer="n\n", succeeds=False)
+        refusal = self.cli("switch", "--json", answer="y\n", code=2)
+        self.assertEqual(refusal["reason"], "confirmation_required")
         self.assertEqual(self.calls("sudo"), [])
         self.assertEqual(self.calls("dry"), [])
         self.assertEqual(self.calls("service"), [])
         self.assertEqual(self.calls("probe"), [])
-        self.cli("switch", succeeds=False, FAIL_PROBE="busy")
+        self.cli("switch", "--yes", code=1, FAIL_PROBE="busy")
         self.assertEqual(self.calls("probe"), [["busy", "guard", "", "old", "yes"]])
         self.assert_state("old", "old")
 
     def test_failed_boot_restores_profile_without_reverting_verified_trial(self):
-        self.cli("switch", succeeds=False, FAIL_BOOT="yes")
+        self.cli("switch", "--yes", code=1, FAIL_BOOT="yes")
         self.assert_state(
             "new",
             "old",
@@ -392,18 +428,19 @@ class LinuxTests(unittest.TestCase):
         unit = "user/database.service"
         system = self.system("new", statefulUnits=[unit])
         (system / "etc/systemd" / unit).touch()
-        report = self.cli("switch", succeeds=False)
-        self.assertIn("--stateful", report)
+        refusal = self.cli("switch", "--yes", "--json", code=2)
+        self.assertEqual(refusal["reason"], "stateful_required")
+        self.assertIn("--stateful", json.dumps(refusal))
         self.assertEqual(self.calls("service"), [])
         self.assert_state("old", "old")
-        self.cli("switch", "--stateful", succeeds=False, FAIL_TEST="new")
+        self.cli("switch", "--yes", "--stateful", code=1, FAIL_TEST="new")
         self.assert_state("new", "old", ["new test", "old"])
 
     def test_removing_previous_stateful_unit_requires_review_and_worker_consent(self):
         unit = "system/database.service"
         previous = self.system("old", statefulUnits=[unit])
         (previous / "etc/systemd" / unit).touch()
-        report = self.cli("switch", succeeds=False)
+        report = self.cli("switch", "--yes", code=2)
         self.assertIn("database.service", report)
         self.assertEqual(self.calls("service"), [])
         self.assert_state("old", "old")
@@ -415,11 +452,11 @@ class LinuxTests(unittest.TestCase):
             "7",
             candidate,
             candidate,
-            succeeds=False,
+            code=1,
         )
         self.assertIn("stateful", report.lower())
         self.assert_state("old", "old")
-        self.cli("switch", "--stateful", succeeds=False, FAIL_TEST="new")
+        self.cli("switch", "--yes", "--stateful", code=1, FAIL_TEST="new")
         self.assert_state("new", "old", ["new test", "old"])
 
     def test_manual_policy_on_either_generation_blocks_automatic_recovery(self):
@@ -433,13 +470,13 @@ class LinuxTests(unittest.TestCase):
                 )
                 self.current.unlink()
                 self.current.symlink_to(self.root / "old")
-                self.cli("switch", succeeds=False, FAIL_TEST="new")
+                self.cli("switch", "--yes", code=1, FAIL_TEST="new")
                 self.assert_state("new", "old", ["new test", "old"])
 
     def test_explicit_rollback_reviews_and_trials_retained_generation(self):
         self.system("old", rollback="manual")
         self.profile.with_name("system-3-link").symlink_to(self.root / "new")
-        self.cli("rollback")
+        self.cli("rollback", "--yes", "--generation", "3")
         self.assertEqual(self.calls("dry"), [["new"]])
         self.assertEqual(
             self.calls("diff"), [[str(self.root / "old"), str(self.root / "new")]]
@@ -452,23 +489,23 @@ class LinuxTests(unittest.TestCase):
     def test_locked_worker_cannot_start_a_second_trial(self):
         with (self.root / "run/fixture-activation.lock").open("w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            self.cli("switch", succeeds=False)
+            self.cli("switch", "--yes", code=1)
             self.assertTrue(self.calls("service"))
             self.assert_state("old", "old")
 
     def test_failed_trial_does_not_replace_competing_activation(self):
         self.system("other")
-        self.cli("switch", succeeds=False, TAKEOVER="active", FAIL_TEST="new")
+        self.cli("switch", "--yes", code=1, TAKEOVER="active", FAIL_TEST="new")
         self.assert_state("other", "old", ["new test", "old"])
 
     def test_changed_profile_prevents_boot_commit(self):
         self.profile.with_name("system-6-link").symlink_to(self.system("other"))
-        self.cli("switch", succeeds=False, TAKEOVER="profile")
+        self.cli("switch", "--yes", code=1, TAKEOVER="profile")
         self.assert_state("new", "other", ["new test", "old"])
 
     def test_boot_failure_does_not_overwrite_competing_profile(self):
         self.profile.with_name("system-6-link").symlink_to(self.system("other"))
-        self.cli("switch", succeeds=False, TAKEOVER="boot", FAIL_BOOT="yes")
+        self.cli("switch", "--yes", code=1, TAKEOVER="boot", FAIL_BOOT="yes")
         self.assert_state(
             "new", "other", ["new test", "old"], ["set", "new"], ["new boot", "new"]
         )

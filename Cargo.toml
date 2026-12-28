@@ -1,6 +1,6 @@
 [package]
 name = "trix"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Review, trial and verify NixOS and nix-darwin deployments"
@@ -8,11 +8,20 @@ license = "MIT"
 repository = "https://github.com/gildrb/trix"
 
 [dependencies]
+anstyle = "1"
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
+clap_lex = "1"
+ctrlc = "3"
 percent-encoding = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+terminal_size = "0.4"
+unicode-width = "0.2"
+
+[[test]]
+name = "deployment"
+harness = false
 
 [lints.rust]
 unsafe_code = "forbid"

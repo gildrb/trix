@@ -3,7 +3,7 @@ use std::process::Command;
 
 use anyhow::{Context, Result, ensure};
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{Platform, check_name, output};
 
@@ -13,6 +13,16 @@ pub(crate) enum Source {
     #[default]
     Origin,
     Checkout,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SourceInfo {
+    pub(crate) checkout: String,
+    pub(crate) upstream: Option<String>,
+    pub(crate) dirty: Vec<String>,
+    pub(crate) commits: Option<Vec<String>>,
+    pub(crate) remaining: usize,
 }
 
 pub(crate) struct Repository {
@@ -56,32 +66,37 @@ impl Repository {
         )
     }
 
-    pub(crate) fn describe(&self, commit: &str, active: Option<&str>) -> Result<()> {
-        let dirty = output(self.git().args(["status", "--porcelain"]))?;
-        let checkout = match self.source {
-            Source::Origin => {
-                println!("origin/{}: {commit}", self.branch);
-                output(self.git().args(["rev-parse", "HEAD"]))?
-            }
+    pub(crate) fn describe(
+        &self,
+        commit: &str,
+        active: Option<&str>,
+        details: bool,
+    ) -> Result<SourceInfo> {
+        let dirty = output(self.git().args(["status", "--porcelain"]))?
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        let (checkout, upstream) = match self.source {
+            Source::Origin => (
+                output(self.git().args(["rev-parse", "HEAD"]))?,
+                Some(commit.to_owned()),
+            ),
             Source::Checkout => {
                 let tracking = format!("refs/remotes/origin/{}", self.branch);
-                let upstream =
-                    output(
-                        self.git()
-                            .args(["for-each-ref", "--format=%(objectname)", &tracking]),
-                    )?;
-                if !upstream.is_empty() {
-                    println!("Last fetched origin/{}: {upstream}", self.branch);
-                }
-                commit.to_owned()
+                let refs = output(self.git().args([
+                    "for-each-ref",
+                    "--format=%(objectname) %(refname)",
+                    &tracking,
+                ]))?;
+                let upstream = refs.lines().find_map(|line| {
+                    let (revision, name) = line.split_once(' ')?;
+                    (name == tracking).then(|| revision.to_owned())
+                });
+                (commit.to_owned(), upstream)
             }
         };
-        println!("Checkout: {checkout}");
-        if !dirty.is_empty() {
-            println!("Local edits (dirty, not deployed):\n{dirty}");
-        }
-        if active == Some(commit) {
-            println!("Running the selected revision.");
+        let (commits, remaining) = if active == Some(commit) {
+            (Some(Vec::new()), 0)
         } else if let Some(active) = active
             && active.len() == 40
             && active.bytes().all(|c| c.is_ascii_hexdigit())
@@ -95,15 +110,40 @@ impl Repository {
             let changes = output(self.git().args([
                 "log",
                 "--left-right",
-                "--oneline",
-                "--max-count=12",
+                "--no-color",
+                "--no-decorate",
+                "--no-show-signature",
+                "--no-notes",
+                "--format=%m%h %<(160,trunc)%s",
                 &format!("{active}...{commit}"),
             ]))?;
-            println!("Changes (< running only, > candidate only; latest 12):\n{changes}");
+            let mut lines = changes.lines();
+            let limit = if details { 500 } else { 5 };
+            let commits = lines
+                .by_ref()
+                .take(limit)
+                .map(|line| {
+                    let line = line.trim_end();
+                    // A merge subject can include a remote URL with embedded credentials.
+                    let line = if line.contains("://") {
+                        line.split_once(' ').map_or(line, |(id, _)| id)
+                    } else {
+                        line
+                    };
+                    line.chars().filter(|c| !c.is_control()).collect()
+                })
+                .collect();
+            (Some(commits), lines.count())
         } else {
-            println!("Running revision not available locally. Use preview to compare closures.");
-        }
-        Ok(())
+            (None, 0)
+        };
+        Ok(SourceInfo {
+            checkout,
+            upstream,
+            dirty,
+            commits,
+            remaining,
+        })
     }
 
     pub(crate) fn build(&self, platform: Platform, commit: &str, link: &Path) -> Result<PathBuf> {
@@ -124,7 +164,7 @@ impl Repository {
                 "&ref=refs/remotes/origin/{}",
                 utf8_percent_encode(&self.branch, RESERVED)
             ),
-            Source::Checkout => String::new(),
+            Source::Checkout => String::from("&ref=HEAD"),
         };
         let attr = match platform {
             Platform::Darwin => format!("darwinConfigurations.{}.system", self.host),

@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{Paths, Policy, check_name, read_json};
 
@@ -140,18 +140,26 @@ pub(crate) fn retained(paths: &Paths) -> Result<Vec<u64>> {
     Ok(numbers)
 }
 
-pub(crate) fn history(paths: &Paths, old: &Snapshot) -> Result<()> {
-    println!("Generation  Revision  Store path (* selected profile)");
-    for id in retained(paths)? {
-        let base = generation(paths, id)?;
-        let policy = Policy::load(&base)?;
-        let rev = revision(&base, policy.as_ref())?;
-        let marker = if id == old.number { '*' } else { ' ' };
-        println!(
-            "{marker}{id:>9}  {}  {}",
-            rev.as_deref().unwrap_or("unknown"),
-            base.display()
-        );
-    }
-    Ok(())
+#[derive(Serialize)]
+pub(crate) struct Generation {
+    pub(crate) generation: u64,
+    pub(crate) revision: Option<String>,
+    pub(crate) path: PathBuf,
+    pub(crate) selected: bool,
+}
+
+pub(crate) fn history(paths: &Paths, old: &Snapshot) -> Result<Vec<Generation>> {
+    retained(paths)?
+        .into_iter()
+        .map(|id| {
+            let path = generation(paths, id)?;
+            let policy = Policy::load(&path)?;
+            Ok(Generation {
+                generation: id,
+                revision: revision(&path, policy.as_ref())?,
+                path,
+                selected: id == old.number,
+            })
+        })
+        .collect()
 }

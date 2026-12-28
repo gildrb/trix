@@ -1,5 +1,6 @@
 import json
 import os
+import select
 import subprocess
 import sys
 import tempfile
@@ -32,6 +33,10 @@ if command == 'nix' and args[0] == 'build':
     link.symlink_to(home / 'candidate')
     print(home / 'candidate')
 elif command == 'sudo':
+    if args[0] == '-n':
+        args.pop(0)
+    print('activation output')
+    print('activation diagnostic', file=sys.stderr)
     if Path(args[1]).name == 'nix-env':
         if args[-2] == '--set':
             generation = profile.with_name('system-13-link')
@@ -126,30 +131,34 @@ class DeployTests(unittest.TestCase):
             ["git", *args], env=self.env, text=True, stderr=subprocess.STDOUT
         ).strip()
 
-    def cli(self, action, answer="", *, error=None, **env):
+    def cli(self, *args, answer="", error=None, code=None, **env):
         log = self.home / "calls"
         log.write_text("")
         result = subprocess.run(
-            [BINARY, "entrypoint", "--exact", "--nocapture"],
+            [BINARY, *args, "--repo", str(self.repo), "--host", "laptop"],
             cwd=Path(__file__).parent,
             check=False,
-            env=self.env
-            | env
-            | {
-                "TRIX_TEST_ARGS": json.dumps(
-                    [action, "--repo", str(self.repo), "--host", "laptop"]
-                )
-            },
+            env=self.env | env,
+            timeout=15,
             input=answer,
             text=True,
             capture_output=True,
         )
-        self.assertEqual(
-            result.returncode, 0 if error is None else 1, result.stdout + result.stderr
-        )
+        if code is None:
+            code = 1 if error else 0
+        self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+        if code:
+            self.assertEqual(result.stdout, "")
+            self.assertNotIn("injected failure", result.stderr)
         if error is not None:
             self.assertIn(error, result.stderr)
         self.calls = [json.loads(line) for line in log.read_text().splitlines()]
+        if "--json" in args:
+            if not code:
+                self.assertEqual(result.stderr, "")
+            payload = result.stderr if code else result.stdout
+            self.assertEqual(len(payload.splitlines()), 1, payload)
+            return json.loads(payload)
         return result.stdout
 
     def commands(self, name):
@@ -175,6 +184,7 @@ class DeployTests(unittest.TestCase):
             self.commands("sudo"),
             [
                 [
+                    "-n",
                     "-H",
                     str(self.bin / "nix-env"),
                     "--profile",
@@ -182,7 +192,7 @@ class DeployTests(unittest.TestCase):
                     option,
                     str(value),
                 ],
-                ["-H", str(system / "sw/bin/darwin-rebuild"), "activate"],
+                ["-n", "-H", str(system / "sw/bin/darwin-rebuild"), "activate"],
             ],
         )
         self.assertEqual(self.current.resolve(), system)
@@ -192,7 +202,43 @@ class DeployTests(unittest.TestCase):
         report = self.cli("status")
         for expected in [self.base, self.upstream, "dirty", "etc/static"]:
             self.assertIn(expected, report)
+        self.assertNotIn("flake.nix", report)
+        self.assertIn("flake.nix", self.cli("status", "--details"))
         self.assertEqual(self.calls, [])
+
+    def test_many_local_edits_stay_compact(self):
+        for index in range(142):
+            (self.repo / f"private-{index}").touch()
+        report = self.cli("status")
+        self.assertIn("143", report)
+        self.assertNotIn("private-", report)
+
+    def test_offline_help_and_invalid_action(self):
+        self.current.unlink()
+        self.repo.rename(self.home / "offline")
+        for args in (
+            ["--help"],
+            ["switch", "--help"],
+            ["unknown"],
+            ["unknown", "--json"],
+        ):
+            result = subprocess.run(
+                [BINARY, *args],
+                check=False,
+                env=self.env | {"PATH": ""},
+                text=True,
+                capture_output=True,
+            )
+            if "--help" in args:
+                self.assertEqual(result.returncode, 0)
+                self.assertIn("switch", result.stdout)
+                self.assertEqual(result.stderr, "")
+            else:
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("unknown", result.stderr)
+                if "--json" in args:
+                    self.assertTrue(json.loads(result.stderr)["reason"])
 
     def test_preflight_names_unmanaged_file_and_missing_prerequisite_before_sudo(self):
         conflict = self.home / "etc/config"
@@ -202,18 +248,25 @@ class DeployTests(unittest.TestCase):
         (self.candidate / "etc/trix.json").write_text(
             json.dumps({"requiredPaths": [missing]})
         )
-        self.cli("switch", "y\n", error=str(conflict))
+        self.cli("switch", "--yes", error=str(conflict))
         self.assertEqual(self.commands("sudo"), [])
         self.assertEqual(conflict.read_text(), "keep this")
         conflict.unlink()
-        self.cli("switch", "y\n", error=missing)
+        self.cli("switch", "--yes", error=missing)
         self.assertEqual(self.commands("sudo"), [])
 
     def test_current_generation_skips_background_work_and_second_activation(self):
-        self.cli("switch", "y\n")
+        switched = self.cli("switch", "--yes", "--json")
+        self.assertEqual(switched["outcome"], "switched")
+        for action in ("verify", "status"):
+            deployment = self.cli(action, "--json")["deployment"]
+            self.assertEqual(deployment["host"], "laptop")
+            self.assertEqual(deployment["generation"], 13)
+            self.assertEqual(deployment["revision"], self.upstream)
+            self.assertEqual(deployment["path"], str(self.candidate))
         self.cli("prebuild")
         self.assertEqual(self.calls, [])
-        self.cli("switch")
+        self.assertEqual(self.cli("switch", "--yes", "--json")["outcome"], "unchanged")
         self.assertEqual(self.commands("sudo"), [])
 
     def test_preview_ignores_dirty_checkout(self):
@@ -221,13 +274,69 @@ class DeployTests(unittest.TestCase):
         self.assert_review()
         self.assertEqual(self.commands("sudo"), [])
 
-    def test_declined_switch_stops_after_review(self):
-        self.cli("switch", "n\n", error="Cancelled")
+    def test_piped_input_never_authorizes_switch(self):
+        self.cli("switch", answer="y\n", code=2, error="--yes")
         self.assert_review()
         self.assertEqual(self.commands("sudo"), [])
+        refusal = self.cli("switch", "--json", answer="y\n", code=2)
+        self.assertEqual(refusal["reason"], "confirmation_required")
+        continuation = refusal["next"][0]["argv"]
+        self.assertEqual(
+            continuation[continuation.index("--expected") + 1], str(self.candidate)
+        )
+        changed = self.cli("switch", "--expected", self.old, "--yes", "--json", code=2)
+        self.assertEqual(changed["reason"], "effects_changed")
+        self.assertEqual(self.commands("sudo"), [])
+
+    def test_terminal_decline_cancels_but_json_never_prompts(self):
+        try:
+            master, slave = os.openpty()
+        except OSError as error:
+            self.skipTest(f"No pseudo-terminal available: {error}")
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        for flags, code in [([], 130), (["--json"], 2)]:
+            os.write(master, b"n\n")
+            with subprocess.Popen(
+                [
+                    BINARY,
+                    "switch",
+                    "--repo",
+                    str(self.repo),
+                    "--host",
+                    "laptop",
+                    "--non-interactive=false",
+                    *flags,
+                ],
+                env=self.env,
+                stdin=slave,
+                stderr=slave,
+                stdout=subprocess.PIPE,
+            ) as process:
+                transcript = bytearray()
+                try:
+                    while True:
+                        ready, _, _ = select.select(
+                            [master, process.stdout], [], [], 15
+                        )
+                        if master in ready:
+                            transcript.extend(os.read(master, 8192))
+                        elif process.stdout in ready:
+                            break
+                        else:
+                            self.fail("Timed out waiting for terminal output")
+                    stdout, _ = process.communicate(timeout=15)
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+                self.assertEqual(process.returncode, code, transcript)
+                self.assertEqual(stdout, b"")
+                self.assertEqual(b"(y/N)" in transcript, not flags)
+            self.assertEqual(self.current.resolve(), self.old)
+            self.assertNotIn('"sudo"', (self.home / "calls").read_text())
 
     def test_switch_activates_reviewed_revision(self):
-        self.cli("switch", "y\n")
+        self.assertEqual(self.cli("switch", "--yes"), f"{self.candidate}\n")
         self.assert_review()
         self.assert_activation(self.candidate, "--set", self.candidate)
 
@@ -235,7 +344,7 @@ class DeployTests(unittest.TestCase):
         (self.candidate / "darwin-version.json").write_text(
             (self.old / "darwin-version.json").read_text()
         )
-        self.cli("switch", "y\n", error=self.upstream)
+        self.cli("switch", "--yes", error=self.upstream)
         self.assertEqual(self.commands("sudo"), [])
 
     def test_failed_verification_reports_missing_path_after_activation(self):
@@ -243,7 +352,7 @@ class DeployTests(unittest.TestCase):
         (self.candidate / "etc/trix.json").write_text(
             json.dumps({"verifyPaths": [missing]})
         )
-        self.cli("switch", "y\n", error=missing)
+        self.cli("switch", "--yes", error=missing)
         self.assert_activation(self.candidate, "--set", self.candidate)
         self.cli("verify", error=missing)
         self.assertEqual(self.commands("sudo"), [])
@@ -258,7 +367,20 @@ class DeployTests(unittest.TestCase):
         self.current.symlink_to(self.candidate)
         report = self.cli("history")
         self.assertLess(report.index(self.upstream), report.index(self.base))
-        self.cli("rollback", "y\n")
+        history = self.cli("history", "--json")
+        self.assertIsNone(history["pagination"]["next"])
+        rows = history["generations"]
+        self.assertEqual([row["generation"] for row in rows], [15, 12, 9, 2])
+        self.assertEqual([row["generation"] for row in rows if row["selected"]], [12])
+        self.assertEqual(report.splitlines()[0], "Generation\tRevision\tPath\tSelected")
+        self.assertEqual(len(report.splitlines()), 5)
+        self.assertIn(f"9\t{self.base}\t{self.old}", report)
+        refusal = self.cli("rollback", "--yes", "--json", code=2)
+        self.assertEqual(refusal["reason"], "missing_generation")
+        self.assertEqual(self.commands("sudo"), [])
+        result = self.cli("rollback", "--generation", "9", "--yes", "--json")
+        self.assertEqual(result["outcome"], "rolled_back")
+        self.assertEqual(result["deployment"]["generation"], 9)
         self.assertEqual(
             self.commands("nix"),
             [["store", "diff-closures", str(self.candidate), str(self.old)]],
@@ -272,9 +394,7 @@ class DeployTests(unittest.TestCase):
             ("", "ready"),
             ("", None),
         ]:
-            self.cli(
-                "prebuild", FAIL=failure, error="injected failure" if failure else None
-            )
+            self.cli("prebuild", FAIL=failure, error=failure or None)
             self.assertEqual(self.commands("sudo"), [])
             notifications = self.commands("osascript")
             self.assertEqual(len(notifications), int(message is not None))
@@ -282,7 +402,7 @@ class DeployTests(unittest.TestCase):
                 self.assertIn(message, notifications[0][-1])
 
     def test_failed_notification_is_retried(self):
-        self.cli("prebuild", FAIL="osascript", error="injected failure")
+        self.cli("prebuild", FAIL="osascript", error="osascript")
         self.assertEqual(self.commands("sudo"), [])
         self.cli("prebuild")
         self.assertEqual(self.commands("sudo"), [])

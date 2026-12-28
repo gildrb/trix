@@ -65,6 +65,33 @@ Activate once with the normal host rebuild command or `nix run github:gildrb/tri
 | `trix rollback` | Review and select the preceding retained generation, skipping gaps. |
 | `trix prebuild` | Prepare a pending candidate in `~/.local/state/trix` without activation. |
 
+## Use Trix in scripts
+
+**Breaking change in 0.3:** piped `y` no longer authorizes a switch. Use `--yes` after review. A non-interactive rollback also requires `--generation N` from `trix history`. `--yes` does not bypass migration checks, supply a missing generation or grant sudo access.
+
+```sh
+trix status --json --fields deployment,outcome
+trix preview --json
+trix switch --yes --json
+```
+
+Pass `--expected PATH` to `switch` to reject a different build. The path is `changes.candidate.path` in the preview JSON. A refused switch returns a continuation with this guard.
+
+`--json` disables prompts without granting consent. Success writes one document to stdout. Failure writes one error document to stderr, with `reason`, `status`, `message` and recovery instructions when available. `trix help --all --json` lists the result fields. `--debug` adds diagnostics on stderr.
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | Completed query or operation, including unchanged |
+| 1 | Operation failed, incomplete or unconfirmed |
+| 2 | Invalid input or missing consent |
+| 130 | Canceled locally |
+
+`status` reports drift as data. `verify` fails on drift. A failed local wait does not stop a supervised trial. Inspect the service journal before retrying.
+
+Human output: queries on stdout, prompts and receipts on stderr. Piped mutations print only the resulting store path on success. Piped history is tab-separated with a header. `--details` expands changes and host reports. On Linux, only `preview --details` requests a privileged dry run without switching.
+
+Prompts require terminal stdin and stderr. Piping stdout alone preserves interaction. CI, `--non-interactive` and detected agents disable prompts. `--non-interactive=false` overrides agent detection only. `TRIX_ACCESSIBLE=1` selects plain output. `--no-color` or nonempty `NO_COLOR` overrides `FORCE_COLOR`. Set `TRIX_GUIDANCE_DISABLED` to hide optional human suggestions.
+
 ## Protect NixOS deployments
 
 After confirmation, Trix runs a dry activation and starts a systemd service. Closing the terminal does not cancel the trial. Follow it with `journalctl -fu trix-activate.service`. `preview --details` explicitly requests a privileged dry activation without starting a trial.

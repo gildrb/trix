@@ -156,7 +156,11 @@ impl Policy {
                         (
                             *name,
                             scope.spawn(|| {
-                                probe.stdin(Stdio::null()).stdout(Stdio::null()).status()
+                                probe.stdin(Stdio::null()).stdout(Stdio::null());
+                                if !as_root {
+                                    probe.stderr(Stdio::null());
+                                }
+                                probe.status()
                             }),
                         )
                     })

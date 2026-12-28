@@ -7,8 +7,20 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
+use serde::Serialize;
 
 use crate::{Candidate, Paths, Phase, Policy, Rollback, Snapshot, generation, run, selected};
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct UnitChanges {
+    pub(crate) system: Vec<String>,
+    pub(crate) user: Vec<String>,
+    pub(crate) stateful: Vec<String>,
+    pub(crate) manual: bool,
+    pub(crate) service: String,
+    pub(crate) install_bootloader: bool,
+}
 
 struct Policies {
     previous: Option<Policy>,
@@ -39,7 +51,11 @@ impl Policies {
         self.target.rollback == Rollback::Manual || self.previous().rollback == Rollback::Manual
     }
 
-    fn migrations(&self, active: &Path, target: &Path, show_units: bool) -> Result<Vec<String>> {
+    fn service(&self) -> String {
+        format!("{}-activate.service", self.previous().activation_name)
+    }
+
+    fn changes(&self, active: &Path, target: &Path, all_units: bool) -> Result<UnitChanges> {
         let before = active.join("etc/systemd");
         let after = target.join("etc/systemd");
         let mut protected = BTreeSet::new();
@@ -52,14 +68,21 @@ impl Policies {
                 protected.insert(unit.as_str());
             }
         }
-        let mut migrations = Vec::new();
-        for scope in ["system", "user"] {
+        let mut changes = UnitChanges {
+            system: Vec::new(),
+            user: Vec::new(),
+            stateful: Vec::new(),
+            manual: self.manual(),
+            service: self.service(),
+            install_bootloader: self.target.install_bootloader,
+        };
+        for (scope, changed) in [("system", &mut changes.system), ("user", &mut changes.user)] {
             let prefix = format!("{scope}/");
             let mut names: BTreeSet<String> = protected
                 .iter()
                 .filter_map(|unit| unit.strip_prefix(&prefix).map(str::to_owned))
                 .collect();
-            if show_units {
+            if all_units {
                 for root in [&before, &after] {
                     for entry in entries(&root.join(scope))? {
                         let file = entry?.file_name();
@@ -71,25 +94,21 @@ impl Policies {
                     }
                 }
             }
-            let mut changed = Vec::new();
             for name in names {
                 let unit = format!("{scope}/{name}");
                 if unit_changed(&before, &after, &unit)
                     .with_context(|| format!("Comparing {unit}"))?
                 {
                     if protected.contains(unit.as_str()) {
-                        migrations.push(unit);
+                        changes.stateful.push(unit);
                     }
-                    if show_units {
+                    if all_units {
                         changed.push(name);
                     }
                 }
             }
-            if show_units {
-                println!("Changed {scope} units: {}", changed.join(", "));
-            }
         }
-        Ok(migrations)
+        Ok(changes)
     }
 }
 
@@ -180,31 +199,8 @@ fn unit_changed(before: &Path, after: &Path, unit: &str) -> Result<bool> {
     Ok(false)
 }
 
-pub(crate) fn review(
-    old: &Snapshot,
-    new: &Candidate,
-    details: bool,
-    applying: bool,
-    stateful: bool,
-) -> Result<()> {
-    let policies = Policies::load(&old.active, &new.target)?;
-    let migrations = policies.migrations(&old.active, &new.target, true)?;
-    if !migrations.is_empty() {
-        println!(
-            "Stateful changes; no automatic downgrade: {}",
-            migrations.join(", ")
-        );
-        ensure!(
-            !applying || stateful,
-            "Review migrations and backups first. Use --stateful for a supervised upgrade."
-        );
-    } else if policies.manual() {
-        println!("Manual recovery policy: no automatic downgrade on trial failure.");
-    }
-    if details && !applying {
-        dry_activate(&new.target)?;
-    }
-    Ok(())
+pub(crate) fn review(old: &Snapshot, new: &Candidate) -> Result<UnitChanges> {
+    Policies::load(&old.active, &new.target)?.changes(&old.active, &new.target, true)
 }
 
 pub(crate) fn activate(
@@ -212,29 +208,36 @@ pub(crate) fn activate(
     old: &Snapshot,
     new: &Candidate,
     stateful: bool,
+    interactive: bool,
 ) -> Result<()> {
     // Applying a candidate gets here only after confirmation, unlike preview --details.
     old.unchanged(paths)?;
-    dry_activate(&new.target)?;
+    dry_activate(&new.target, interactive)?;
     let policies = Policies::load(&old.active, &new.target)?;
-    let name = &policies.previous().activation_name;
-    let worker =
-        PathBuf::from(std::env::var_os("TRIX_WORKER").context("Missing TRIX_WORKER wrapper")?);
-    ensure!(
-        worker.is_absolute(),
-        "Expected an absolute TRIX_WORKER path"
-    );
-    println!("Deployment log: journalctl -fu {name}-activate.service");
-    let mut service = Command::new("sudo");
+    let unit = policies.service();
+    let mut service = crate::sudo(interactive);
     service
         .arg("systemd-run")
-        .arg(format!("--unit={name}-activate"))
+        .arg(format!("--unit={unit}"))
         .args([
             "--collect",
             "--wait",
             "--service-type=exec",
             "--working-directory=/",
-        ])
+        ]);
+    let worker = match std::env::var_os("TRIX_WORKER") {
+        Some(path) => PathBuf::from(path),
+        None => {
+            service
+                .arg("--setenv=PATH=/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin");
+            std::env::current_exe().context("Locating activation worker")?
+        }
+    };
+    ensure!(
+        worker.is_absolute(),
+        "Expected an absolute TRIX_WORKER path"
+    );
+    service
         .arg(worker)
         .arg("activate")
         .arg(&old.active)
@@ -251,7 +254,13 @@ pub(crate) fn activate(
     if stateful {
         service.arg("--stateful");
     }
-    run(&mut service)
+    run(&mut service).map_err(|error| {
+        if error.is::<io::Error>() {
+            error
+        } else {
+            error.context(crate::Submitted(unit))
+        }
+    })
 }
 
 #[derive(Debug, clap::Args)]
@@ -300,11 +309,11 @@ impl Worker {
             "Selected system differs from the reviewed target"
         );
         check_generation(paths, &new.base, new.generation)?;
-        let migrations = policies.migrations(&old.active, &new.target, false)?;
+        let changes = policies.changes(&old.active, &new.target, false)?;
         ensure!(
-            migrations.is_empty() || self.stateful,
+            changes.stateful.is_empty() || self.stateful,
             "Stateful upgrade requires --stateful: {}",
-            migrations.join(", ")
+            changes.stateful.join(", ")
         );
         if previous.guards != policies.target.guards {
             previous.check(Phase::Guard, mode, true)?;
@@ -314,7 +323,7 @@ impl Worker {
         if let Err(failure) = trial(paths, &old, &new.target, &policies.target) {
             eprintln!("Trial failed: {failure:#}");
             ensure!(
-                migrations.is_empty() && !policies.manual(),
+                changes.stateful.is_empty() && !changes.manual,
                 "No automatic downgrade. Inspect data and services before recovery."
             );
             trial_snapshot(paths, &old, &new.target)?;
@@ -323,7 +332,7 @@ impl Worker {
                 .context("Failed to restore and verify the previous configuration")?;
             bail!("Trial failed. Previous configuration restored and verified.");
         }
-        install(paths, &old, &new, policies.target.install_bootloader)
+        install(paths, &old, &new, changes.install_bootloader)
     }
 }
 
@@ -339,10 +348,12 @@ fn trial_snapshot(paths: &Paths, old: &Snapshot, target: &Path) -> Result<Snapsh
 }
 
 fn trial(paths: &Paths, old: &Snapshot, target: &Path, policy: &Policy) -> Result<()> {
-    run(Command::new("timeout")
-        .args(["-k", "30s", "15m"])
-        .arg(target.join("bin/switch-to-configuration"))
-        .arg("test"))?;
+    crate::journal(
+        Command::new("timeout")
+            .args(["-k", "30s", "15m"])
+            .arg(target.join("bin/switch-to-configuration"))
+            .arg("test"),
+    )?;
     let start = Instant::now();
     let grace = Duration::from_secs(policy.startup_grace_seconds);
     loop {
@@ -379,7 +390,7 @@ fn set_profile(paths: &Paths, base: &Path, number: Option<u64>) -> Result<()> {
     } else {
         command.arg("--set").arg(base);
     }
-    run(&mut command)
+    crate::journal(&mut command)
 }
 
 fn install(paths: &Paths, old: &Snapshot, new: &Candidate, install_bootloader: bool) -> Result<()> {
@@ -401,7 +412,7 @@ fn install(paths: &Paths, old: &Snapshot, new: &Candidate, install_bootloader: b
     if install_bootloader {
         boot.env("NIXOS_INSTALL_BOOTLOADER", "1");
     }
-    if let Err(failure) = run(&mut boot) {
+    if let Err(failure) = crate::journal(&mut boot) {
         eprintln!(
             "Boot installation failed: {failure:#}. Inspect the boot partition before rebooting."
         );
@@ -420,8 +431,10 @@ fn install(paths: &Paths, old: &Snapshot, new: &Candidate, install_bootloader: b
     installed.unchanged(paths)
 }
 
-fn dry_activate(target: &Path) -> Result<()> {
-    run(Command::new("sudo")
-        .arg(target.join("bin/switch-to-configuration"))
-        .arg("dry-activate"))
+pub(crate) fn dry_activate(target: &Path, interactive: bool) -> Result<String> {
+    crate::transcript(
+        crate::sudo(interactive)
+            .arg(target.join("bin/switch-to-configuration"))
+            .arg("dry-activate"),
+    )
 }
